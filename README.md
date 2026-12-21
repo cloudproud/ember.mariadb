@@ -56,6 +56,8 @@ The key is mounted read-only. `SMOKE_NETWORK` defaults to `host`; `EMBER_ADDRESS
 
 ### Standalone
 
+Allow outbound HTTPS to the edge API in the connection key. New keys default to `https://edge.lab.ember.cloudproud.io`.
+
 Copy the bundle to the host. Store the connection key for the `database_cluster` node in a file readable only by
 the server user (`mysql`, mode `0600`). Configure every normalized address services use to connect so their
 requests can be joined to statements. As root:
