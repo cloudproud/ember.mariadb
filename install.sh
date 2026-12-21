@@ -8,6 +8,7 @@
 #   EMBER_KEY_FILE    standalone: absolute path to the connection key on the server
 #   EMBER_NODE        standalone: name of the database cluster
 #   EMBER_ADDRESSES   standalone: comma-separated normalized addresses clients use
+#   EMBER_API_URL     standalone: the edge API URL, replacing the connection key's (default: the key's)
 #   EMBER_PLUGIN_DIR  the server's plugin_dir (default: the server's own setting)
 #   EMBER_CONF_DIR    where ember.cnf goes (default: the first of /etc/mysql/conf.d, /etc/my.cnf.d and
 #                     /etc/mysql/mariadb.conf.d that exists)
@@ -21,10 +22,10 @@ fail() {
 	exit 1
 }
 
-case "${EMBER_KEY_FILE:-}${EMBER_NODE:-}${EMBER_ADDRESSES:-}$socket" in
+case "${EMBER_KEY_FILE:-}${EMBER_NODE:-}${EMBER_ADDRESSES:-}${EMBER_API_URL:-}$socket" in
 *\"* | *\'* | *\\* | *[[:cntrl:]]*) fail "settings must not contain quotes, backslashes or control characters" ;;
 esac
-if [ -n "${EMBER_KEY_FILE:-}${EMBER_NODE:-}${EMBER_ADDRESSES:-}" ]; then
+if [ -n "${EMBER_KEY_FILE:-}${EMBER_NODE:-}${EMBER_ADDRESSES:-}${EMBER_API_URL:-}" ]; then
 	[ -z "${EMBER_SOCKET:-}" ] || fail "use either standalone settings or EMBER_SOCKET"
 	case "${EMBER_KEY_FILE:-}" in
 	/*) ;;
@@ -38,6 +39,8 @@ if [ -n "${EMBER_KEY_FILE:-}${EMBER_NODE:-}${EMBER_ADDRESSES:-}" ]; then
 	settings="loose-ember-key-file = \"$EMBER_KEY_FILE\"
 loose-ember-node = \"$EMBER_NODE\"
 loose-ember-addresses = \"$EMBER_ADDRESSES\""
+	[ -z "${EMBER_API_URL:-}" ] || settings="$settings
+loose-ember-api-url = \"$EMBER_API_URL\""
 else
 	settings="loose-ember-socket = \"$socket\""
 fi

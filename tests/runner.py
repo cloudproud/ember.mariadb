@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import time
+import zlib
 
 from sensor import MARKER, standalone
 
@@ -250,9 +251,42 @@ def answers(user, password, database):
     return err, msg
 
 
+def platform_url(path, replace):
+    """Rewrites the connection key file to name `replace` as its platform_url and returns the URL it named."""
+    with open(path) as f:
+        prefix, body = f.read().strip().split("_", 1)
+    msg = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))[:-4]
+    # platform_url is field 1, written first; ember-receiver's URL fits a one-byte length.
+    if msg[0] != 0x0a or msg[1] >= 0x80:
+        raise RuntimeError("unexpected connection key layout")
+    old = msg[2:2 + msg[1]].decode()
+    msg = bytes([0x0a, len(replace)]) + replace.encode() + msg[2 + msg[1]:]
+    # Without O_CREAT, which protected_regular refuses even root on another user's file in /tmp.
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_TRUNC), "w") as f:
+        f.write(prefix + "_" + base64.urlsafe_b64encode(msg + zlib.crc32(msg).to_bytes(4, "big")).decode().rstrip("="))
+    return old
+
+
 def run_standalone(smoke):
     with standalone("mysql", "127.0.0.1:3306", smoke) as (key, node, addresses):
         env = dict(os.environ, EMBER_KEY_FILE=key, EMBER_NODE=node, EMBER_ADDRESSES=addresses)
+        if not smoke:
+            subprocess.run(["/out/install.sh"], env=dict(env, EMBER_API_URL="ftp://127.0.0.1"), check=True)
+            logged = os.path.getsize("/tmp/server.log")
+            # start_server returns once the server answers.
+            server = start_server(local_only=True)
+            try:
+                with open("/tmp/server.log") as f:
+                    f.seek(logged)
+                    if "ember: standalone sender unavailable" not in f.read():
+                        raise RuntimeError("an invalid ember_api_url did not keep the standalone sender from starting")
+            finally:
+                server.terminate()
+                if server.wait(timeout=20):
+                    raise RuntimeError("standalone server shutdown failed")
+            print("ok: an invalid ember_api_url keeps the sender from starting", flush=True)
+            # Only ember_api_url reaches the receiver: the key now names a closed port.
+            env["EMBER_API_URL"] = platform_url(key, "http://127.0.0.1:9")
         subprocess.run(["/out/install.sh"], env=env, check=True)
         server = start_server(local_only=True)
         try:

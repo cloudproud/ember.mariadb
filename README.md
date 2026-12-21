@@ -50,13 +50,15 @@ For a live smoke test, use a dedicated test cluster key and check the cluster's 
 make smoke EMBER_KEY_FILE=/etc/ember/test.key EMBER_NODE=shop-db
 ```
 
-The key is mounted read-only. `SMOKE_NETWORK` defaults to `host`; `EMBER_ADDRESSES` overrides `127.0.0.1:3306`.
+The key is mounted read-only. `SMOKE_NETWORK` defaults to `host`; `EMBER_ADDRESSES` overrides `127.0.0.1:3306`;
+`EMBER_API_URL` sets `ember_api_url`.
 
 ## Install
 
 ### Standalone
 
-Allow outbound HTTPS to the edge API in the connection key. New keys default to `https://edge.lab.ember.cloudproud.io`.
+Allow outbound HTTPS to the edge API in the connection key (or `EMBER_API_URL`). New keys default to
+`https://edge.lab.ember.cloudproud.io`.
 
 Copy the bundle to the host. Store the connection key for the `database_cluster` node in a file readable only by
 the server user (`mysql`, mode `0600`). Configure every normalized address services use to connect so their
@@ -67,10 +69,11 @@ EMBER_KEY_FILE=/etc/ember/cluster.key EMBER_NODE=shop-db \
   EMBER_ADDRESSES=10.0.0.5:3306,unix:/run/mysqld/mysqld.sock ./install.sh
 ```
 
-The installer puts both libraries in `plugin_dir`. Restart the server. One sender thread enrolls, batches and sends
-for all sessions. The server needs outbound HTTPS access to the edge API. An unreadable key or unavailable sender
-does not switch to the agent. Restart after changing the key file. In containers, configure the path at image
-build time and mount the key read-only at runtime, never copy the key into an image.
+To reach another edge API than the key names, add `EMBER_API_URL=https://edge.example.com`: it becomes
+`ember_api_url`. The installer puts both libraries in `plugin_dir`. Restart the server. One sender thread enrolls,
+batches and sends for all sessions. The server needs outbound HTTPS access to the edge API. An unreadable key or
+unavailable sender does not switch to the agent. Restart after changing the key file. In containers, configure the
+path at image build time and mount the key read-only at runtime, never copy the key into an image.
 
 ### With a host agent
 
@@ -129,6 +132,7 @@ Read at startup only; no session can change them.
 | `ember_key_file` | empty | standalone: absolute path to the connection key, not the key itself |
 | `ember_node` | empty | standalone: database cluster name |
 | `ember_addresses` | empty | standalone: comma-separated normalized server addresses |
+| `ember_api_url` | empty | standalone: edge API URL replacing the connection key's (empty: the key's) |
 | `ember_socket` | `/run/ember/ember.sock` | the agent's cluster socket, used only with all standalone settings empty |
 | `ember_capture_limit` | `65536` | statement bytes captured (at most 196608); longer statements are cut, their full size kept |
 | `ember_enabled` | `ON` | `OFF` keeps the plugin loaded but silent |

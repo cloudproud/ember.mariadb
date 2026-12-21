@@ -58,7 +58,7 @@ enum { ORIGIN_CLIENT = 0, ORIGIN_SERVICE = 1 };
 /* ---- settings and counters --------------------------------------------------------------------------------- */
 
 static char *ember_socket;
-static char *ember_key_file, *ember_node, *ember_addresses;
+static char *ember_key_file, *ember_node, *ember_addresses, *ember_api_url;
 static EmberNative native;
 static void *sender;
 static bool standalone;
@@ -527,6 +527,8 @@ static MYSQL_SYSVAR_STR(node, ember_node, PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMD
 	"Standalone database cluster name", NULL, NULL, (char *) "");
 static MYSQL_SYSVAR_STR(addresses, ember_addresses, PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
 	"Comma-separated server addresses for standalone enrollment", NULL, NULL, (char *) "");
+static MYSQL_SYSVAR_STR(api_url, ember_api_url, PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
+	"Standalone sender's edge API URL, replacing the connection key's", NULL, NULL, (char *) "");
 static MYSQL_SYSVAR_ULONG(capture_limit, ember_capture_limit, PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
 	"Statement bytes captured", NULL, NULL, 65536, 0, MAX_SUBMISSION, 0);
 static MYSQL_SYSVAR_BOOL(enabled, ember_enabled, PLUGIN_VAR_READONLY | PLUGIN_VAR_OPCMDARG,
@@ -544,7 +546,7 @@ static MYSQL_THDVAR_BOOL(submitted, PLUGIN_VAR_NOSYSVAR | PLUGIN_VAR_NOCMDOPT | 
 #endif
 
 static ember_sys_var *ember_vars[] = {
-	MYSQL_SYSVAR(key_file), MYSQL_SYSVAR(node), MYSQL_SYSVAR(addresses),
+	MYSQL_SYSVAR(key_file), MYSQL_SYSVAR(node), MYSQL_SYSVAR(addresses), MYSQL_SYSVAR(api_url),
 	MYSQL_SYSVAR(socket), MYSQL_SYSVAR(capture_limit), MYSQL_SYSVAR(enabled), MYSQL_SYSVAR(start),
 #ifdef EMBER_MYSQL
 	MYSQL_SYSVAR(depth), MYSQL_SYSVAR(submitted),
@@ -910,11 +912,11 @@ static int ember_init(void *p)
 	memset(&addr, 0, sizeof addr);
 	addr.sun_family = AF_UNIX;
 	standalone = (ember_key_file && *ember_key_file) || (ember_node && *ember_node) ||
-		(ember_addresses && *ember_addresses);
+		(ember_addresses && *ember_addresses) || (ember_api_url && *ember_api_url);
 	if (standalone) {
 		/* Plugin init runs in the server process, before any audit callback. The sender owns fd. */
 		if (ember_enabled && ember_load(&native)) {
-			sender = native.start(ember_key_file, "database_cluster", ember_node, ember_addresses);
+			sender = native.start(ember_key_file, "database_cluster", ember_node, ember_addresses, ember_api_url);
 			fd = native.fd(sender);
 		}
 		if (ember_enabled && fd < 0) {
