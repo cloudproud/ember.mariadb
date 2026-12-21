@@ -1,0 +1,5 @@
+*
+!install.sh
+!plugin/build.sh
+!plugin/ember.c
+!tests/client.c

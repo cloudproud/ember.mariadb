@@ -1,0 +1,334 @@
+"""Runs proto/vectors/db-mysql.json against the server of this image with ember.so installed (tests/run.sh).
+
+Starts the server with a fresh data directory, runs the vector file's `setup` as root while the agent socket is
+missing (the server must keep answering, and count the drops), then binds the socket with `ember listen`, runs every
+vector through tests/client.c and compares the submissions, then checks the server keeps answering once the socket
+refuses and once it is gone again. The vector format is stated in the vector file's `description`.
+"""
+
+import base64
+import json
+import os
+import re
+import select
+import shutil
+import subprocess
+import sys
+import time
+
+from sensor import MARKER, standalone
+
+SOCKET = "/run/ember/ember.sock"
+SERVER_SOCKET = "/run/mysqld/mysqld.sock"
+UUID4 = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+
+FLAVOR = "mariadb" if shutil.which("mariadbd") else "mysql"
+SERVER = "mariadbd" if FLAVOR == "mariadb" else "mysqld"
+failures = []
+
+
+def fail(msg):
+    failures.append(msg)
+    print("FAIL " + msg, flush=True)
+
+
+def escape(s):
+    return s.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n")
+
+
+class Client:
+    """One tests/client.c process: one session at a time."""
+
+    def __init__(self):
+        self.p = subprocess.Popen(["ember-sql"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+    def call(self, *fields):
+        self.p.stdin.write("\t".join(escape(str(f)) for f in fields) + "\n")
+        self.p.stdin.flush()
+        line = self.p.stdout.readline().rstrip("\n")
+        if line.startswith("ok"):
+            return 0, line[3:]
+        _, no, msg = (line.split(" ", 2) + ["", ""])[:3]
+        return int(no or -1), msg
+
+    def connect(self, user, password="", database="", program="", tcp=True, multi=False):
+        host, port, sock = ("127.0.0.1", 3306, "") if tcp else ("localhost", 0, SERVER_SOCKET)
+        # MySQL's caching_sha2_password sends the password only over TLS or a unix socket
+        tls = 1 if tcp and FLAVOR == "mysql" else 0
+        return self.call("connect", host, port, sock, user, password, database, program, tls, int(multi))
+
+    def close(self):
+        self.p.stdin.close()
+        self.p.wait()
+
+
+def root_value(sql):
+    c = Client()
+    err, _ = c.connect("root", tcp=False)
+    value = c.call("value", sql) if not err else (err, "")
+    c.close()
+    if value[0]:
+        raise RuntimeError(f"{sql}: error {value[0]} {value[1]}")
+    return value[1]
+
+
+def status(name):
+    return int(root_value(f"SHOW GLOBAL STATUS LIKE '{name}'"))
+
+
+def initialize(settings):
+    conf = next(d for d in ("/etc/mysql/conf.d", "/etc/my.cnf.d", "/etc/mysql/mariadb.conf.d")
+                if os.path.exists(os.path.join(d, "ember.cnf")))
+    with open(os.path.join(conf, "ember-test.cnf"), "w") as f:
+        # `loose-`, as install.sh writes them: initializing the data directory runs without plugins
+        f.write("[mysqld]\n" + "".join(f"loose-{k} = {v}\n" for k, v in settings.items()))
+    log = open("/tmp/server.log", "w")
+    if FLAVOR == "mariadb":
+        init = ["mariadb-install-db", "--user=mysql", "--auth-root-authentication-method=normal", "--skip-test-db"]
+    else:
+        init = ["mysqld", "--initialize-insecure", "--user=mysql"]
+    if subprocess.run(init, stdout=log, stderr=subprocess.STDOUT).returncode:
+        print(open("/tmp/server.log").read())
+        raise RuntimeError("initializing the data directory failed")
+    os.makedirs("/run/mysqld", exist_ok=True)
+    shutil.chown("/run/mysqld", "mysql", "mysql")
+
+def start_server(local_only=False):
+    log = open("/tmp/server.log", "a")
+    options = ["--skip-networking"] if local_only else []
+    if FLAVOR == "mysql" and local_only:
+        options.append("--mysqlx=0")
+    server = subprocess.Popen([SERVER, "--user=mysql", "--bind-address=127.0.0.1", "--port=3306",
+                               f"--socket={SERVER_SOCKET}", *options], stdout=log, stderr=subprocess.STDOUT)
+    for _ in range(120):
+        if server.poll() is not None:
+            break
+        c = Client()
+        err, _ = c.connect("root", tcp=False)
+        c.close()
+        if not err:
+            return server
+        time.sleep(0.5)
+    print(open("/tmp/server.log").read())
+    raise RuntimeError("the server did not start")
+
+
+class Listener:
+    def __init__(self):
+        os.makedirs(os.path.dirname(SOCKET), exist_ok=True)
+        self.p = subprocess.Popen(["ember", "listen", SOCKET], stdout=subprocess.PIPE)
+        self.buf = b""
+        for _ in range(100):
+            if os.path.exists(SOCKET):
+                return
+            time.sleep(0.05)
+        raise RuntimeError("ember listen did not bind the socket")
+
+    def read(self, count, timeout):
+        """Up to `count` submissions, waiting at most `timeout` seconds for each."""
+        out = []
+        while len(out) < count:
+            while b"\n" not in self.buf:
+                ready, _, _ = select.select([self.p.stdout], [], [], timeout)
+                if not ready:
+                    return out
+                chunk = os.read(self.p.stdout.fileno(), 1 << 20)
+                if not chunk:
+                    return out
+                self.buf += chunk
+            line, self.buf = self.buf.split(b"\n", 1)
+            out.append(json.loads(line))
+        return out
+
+    def stop(self):
+        self.p.kill()
+        self.p.wait()
+
+
+def camel(k):
+    head, *rest = k.split("_")
+    return head + "".join(w[:1].upper() + w[1:] for w in rest)
+
+
+def norm(v):
+    """Protojson with camelCase names and every number as a string, so equal messages compare equal."""
+    if isinstance(v, dict):
+        return {camel(k): norm(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [norm(x) for x in v]
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, int):
+        return str(v)
+    return v
+
+
+def for_flavor(event, rules):
+    """The expected event as this flavor submits it (the vector file's `flavors`)."""
+    event = json.loads(json.dumps(event))
+    omit = set(rules.get("omit", []))
+    queries = rules.get("queries", {})
+    parts = []
+    for part in event.get("parts", []):
+        text = base64.b64decode(part["data"]).decode() if part["name"] == "query" else None
+        if text in queries:
+            data = queries[text].encode()
+            part["data"] = base64.b64encode(data).decode()
+            part["size"] = len(data)
+        if "pairs" in part:
+            pairs = [p for p in part["pairs"] if p["key"] not in omit]
+            if not pairs:
+                continue
+            part["pairs"] = pairs
+        parts.append(part)
+    event["parts"] = parts
+    if rules.get("principal") == "user" and "principal" in event:
+        event["principal"] = event["principal"].rsplit("@", 1)[0]
+    return event
+
+
+def run_vector(v, rules, listener):
+    c = Client()
+    started = time.time() * 1000
+    conn = v["connect"]
+    err, connection = c.connect(conn["user"], conn.get("password", ""), conn.get("database", ""),
+                                conn.get("program", ""), tcp=not conn.get("unix_socket", False),
+                                multi=conn.get("multi_statements", False))
+    if err != v.get("error", 0):
+        fail(f"{v['name']}: connect answered {err} {connection}, expected {v.get('error', 0)}")
+    connections = [connection] if not err else []
+    for step in v.get("steps", []):
+        if err:
+            break
+        if "sql" in step:
+            got, msg = c.call("sql", step["sql"])
+        elif "prepare" in step:
+            got, msg = c.call("prepare", step["prepare"], *step.get("params", []))
+        else:
+            cu = step["change_user"]
+            got, msg = c.call("change_user", cu["user"], cu.get("password", ""), cu.get("database", ""))
+            if not got:
+                connections.append(msg)
+        if got != step.get("error", 0):
+            fail(f"{v['name']}: {step} answered {got} {msg}")
+    c.close()
+
+    expected = [norm(for_flavor(e, rules)) for e in v["events"]]
+    got = listener.read(len(expected), 5)
+    got += listener.read(1, 0.3)  # nothing more may come
+    if os.environ.get("EMBER_DUMP"):
+        print(json.dumps({"vector": v["name"], "submissions": got}), flush=True)
+    if len(got) != len(expected):
+        fail(f"{v['name']}: {len(got)} submissions, expected {len(expected)}: {json.dumps(got)}")
+        return len(got)
+    now = time.time() * 1000
+    for i, (sub, want) in enumerate(zip(got, expected)):
+        event = sub.get("event")
+        if event is None or set(sub) != {"event"}:
+            fail(f"{v['name']} #{i}: not an event submission: {json.dumps(sub)}")
+            continue
+        if not UUID4.match(event.pop("id", "")):
+            fail(f"{v['name']} #{i}: id is not a UUIDv4")
+        ts = int(event.pop("ts", 0))
+        if not started - 1000 <= ts <= now + 1000:
+            fail(f"{v['name']} #{i}: ts {ts} outside the run ({started:.0f}-{now:.0f})")
+        server_id = event.pop("connection", {}).get("serverId", "0")
+        if (connections and server_id not in connections) or server_id == "0":
+            fail(f"{v['name']} #{i}: connection.serverId {server_id}, expected one of {connections or 'non-zero'}")
+        if event != want:
+            fail(f"{v['name']} #{i}:\n  got      {json.dumps(event, sort_keys=True)}\n"
+                 f"  expected {json.dumps(want, sort_keys=True)}")
+    return len(got)
+
+
+def answers(user, password, database):
+    c = Client()
+    err, msg = c.connect(user, password, database)
+    if not err:
+        err, msg = c.call("sql", "SELECT 1")
+    c.close()
+    return err, msg
+
+
+def run_standalone(smoke):
+    with standalone("mysql", "127.0.0.1:3306", smoke) as (key, node, addresses):
+        env = dict(os.environ, EMBER_KEY_FILE=key, EMBER_NODE=node, EMBER_ADDRESSES=addresses)
+        subprocess.run(["/out/install.sh"], env=env, check=True)
+        server = start_server(local_only=True)
+        try:
+            if root_value("SELECT @@global.ember_node") != node:
+                raise RuntimeError("standalone plugin settings not applied")
+            c = Client()
+            try:
+                if c.connect("root", database="mysql", tcp=False)[0]:
+                    raise RuntimeError("standalone connection failed")
+                if c.call("value", f"SELECT '{MARKER}'") != (0, MARKER):
+                    raise RuntimeError("standalone statement failed")
+            finally:
+                c.close()
+            if status("Ember_sent") < 2:
+                raise RuntimeError("standalone sender did not accept the submissions")
+        finally:
+            server.terminate()
+            if server.wait(timeout=20):
+                raise RuntimeError("standalone server shutdown failed")
+
+
+def main():
+    if sys.argv[1] == "--smoke":
+        initialize({})
+        return run_standalone(True)
+    doc = json.load(open(sys.argv[1]))
+    rules = doc["flavors"].get(FLAVOR, {})
+    initialize(doc["settings"])
+    server = start_server()
+    try:
+        # the agent socket is missing: setup runs, its submissions are dropped
+        c = Client()
+        c.connect("root", tcp=False)
+        for sql in doc["setup"]:
+            err, msg = c.call("sql", sql)
+            if err:
+                raise RuntimeError(f"setup {sql}: {err} {msg}")
+        c.close()
+        for user, password, database in doc["accounts"]:
+            # caches each account's password hash, so TCP logins without TLS work on MySQL too
+            c = Client()
+            c.connect(user, password, database, tcp=False)
+            c.close()
+        if status("Ember_dropped") < len(doc["setup"]) or status("Ember_sent") != 0:
+            fail("the setup's submissions to a missing socket were not counted as dropped")
+
+        listener = Listener()
+        received = 0
+        for v in doc["vectors"]:
+            received += run_vector(v, rules, listener)
+        listener.stop()
+        if status("Ember_sent") != received:
+            fail(f"Ember_sent {status('Ember_sent')}, but ember listen received {received}")
+
+        user, password, database = doc["accounts"][0]
+        for state in ("refusing", "missing"):
+            if state == "missing":
+                os.remove(SOCKET)
+            # reading the counter drops submissions of its own: count those, then the session's on top
+            base = status("Ember_dropped")
+            own = status("Ember_dropped") - base
+            err, msg = answers(user, password, database)
+            if err:
+                fail(f"with the agent socket {state} the server answered {err} {msg}")
+            if status("Ember_dropped") - base - own <= own:
+                fail(f"with the agent socket {state} the session's drops were not counted")
+    finally:
+        server.terminate()
+        server.wait()
+    if failures:
+        print(open("/tmp/server.log").read()[-4000:])
+        print(f"{len(failures)} failures ({FLAVOR}, {doc['vectors'].__len__()} vectors)")
+        sys.exit(1)
+    print(f"ok: {len(doc['vectors'])} vectors and the failure modes ({FLAVOR})")
+    run_standalone(False)
+
+
+if __name__ == "__main__":
+    main()
