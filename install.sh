@@ -1,7 +1,7 @@
 #!/bin/sh
-# Installs Ember's database sensor into the MariaDB or MySQL server of this machine or image (README.md): finds the
-# server's flavor and version, copies the ember.so built for them (FLAVOR-MAJOR.MINOR/ember.so next to this script)
-# into the server's plugin_dir and writes a configuration snippet that loads it. Run as root, then restart the server.
+# Installs Ember's database sensor into the MariaDB server of this machine or image (README.md): finds the server's
+# version, copies the ember.so built for it (mariadb-MAJOR.MINOR/ember.so next to this script) into the server's
+# plugin_dir and writes a configuration snippet that loads it. Run as root, then restart the server.
 #
 # Settings (environment):
 #   EMBER_SOCKET      the cluster's agent socket (default /run/ember/ember.sock)
@@ -45,32 +45,22 @@ else
 	settings="loose-ember-socket = \"$socket\""
 fi
 
-if command -v mariadbd >/dev/null; then
-	server=mariadbd
-elif command -v mysqld >/dev/null; then
-	server=mysqld
-else
-	fail "no mariadbd or mysqld on PATH"
-fi
-banner=$($server --version)
-case $banner in
-*MariaDB*) flavor=mariadb ;;
-*) flavor=mysql ;;
-esac
+command -v mariadbd >/dev/null || fail "no mariadbd on PATH"
+banner=$(mariadbd --version)
 version=$(echo "$banner" | sed -n 's/.* Ver \([0-9]*\.[0-9]*\.[0-9]*\).*/\1/p')
 [ -n "$version" ] || fail "cannot read the server's version from: $banner"
-build=$flavor-${version%.*}
+build=mariadb-${version%.*}
 
 so=$here/$build/ember.so
-[ -f "$so" ] || fail "no ember.so for $flavor $version (looked for $so; built: $(cd "$here" && ls -d */ 2>/dev/null |
+[ -f "$so" ] || fail "no ember.so for MariaDB $version (looked for $so; built: $(cd "$here" && ls -d */ 2>/dev/null |
 	tr -d / | tr '\n' ' '))"
 built=$(cat "$here/$build/VERSION")
-if [ "$built" != "$flavor $version" ]; then
-	echo "ember: warning: ember.so was built against $built, the server is $flavor $version;" \
+if [ "$built" != "mariadb $version" ]; then
+	echo "ember: warning: ember.so was built against $built, the server is mariadb $version;" \
 		"rebuild it against this version if the server refuses to load it" >&2
 fi
 
-plugin_dir=${EMBER_PLUGIN_DIR:-$($server --verbose --help 2>/dev/null | awk '$1 == "plugin-dir" { print $2 }')}
+plugin_dir=${EMBER_PLUGIN_DIR:-$(mariadbd --verbose --help 2>/dev/null | awk '$1 == "plugin-dir" { print $2 }')}
 [ -d "$plugin_dir" ] || fail "cannot find the server's plugin_dir (set EMBER_PLUGIN_DIR)"
 
 conf_dir=${EMBER_CONF_DIR:-}
@@ -95,4 +85,4 @@ EOF
 chmod 0644 "$conf_dir/ember.cnf"
 
 echo "ember: installed $plugin_dir/ember.so ($built), libember_native.so and $conf_dir/ember.cnf."
-echo "ember: restart the server to load it (systemctl restart $flavor, or restart its container)."
+echo "ember: restart the server to load it (systemctl restart mariadb, or restart its container)."

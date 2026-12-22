@@ -23,8 +23,6 @@ SOCKET = "/run/ember/ember.sock"
 SERVER_SOCKET = "/run/mysqld/mysqld.sock"
 UUID4 = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 
-FLAVOR = "mariadb" if shutil.which("mariadbd") else "mysql"
-SERVER = "mariadbd" if FLAVOR == "mariadb" else "mysqld"
 failures = []
 
 
@@ -54,9 +52,7 @@ class Client:
 
     def connect(self, user, password="", database="", program="", tcp=True, multi=False):
         host, port, sock = ("127.0.0.1", 3306, "") if tcp else ("localhost", 0, SERVER_SOCKET)
-        # MySQL's caching_sha2_password sends the password only over TLS or a unix socket
-        tls = 1 if tcp and FLAVOR == "mysql" else 0
-        return self.call("connect", host, port, sock, user, password, database, program, tls, int(multi))
+        return self.call("connect", host, port, sock, user, password, database, program, int(multi))
 
     def close(self):
         self.p.stdin.close()
@@ -84,10 +80,7 @@ def initialize(settings):
         # `loose-`, as install.sh writes them: initializing the data directory runs without plugins
         f.write("[mysqld]\n" + "".join(f"loose-{k} = {v}\n" for k, v in settings.items()))
     log = open("/tmp/server.log", "w")
-    if FLAVOR == "mariadb":
-        init = ["mariadb-install-db", "--user=mysql", "--auth-root-authentication-method=normal", "--skip-test-db"]
-    else:
-        init = ["mysqld", "--initialize-insecure", "--user=mysql"]
+    init = ["mariadb-install-db", "--user=mysql", "--auth-root-authentication-method=normal", "--skip-test-db"]
     if subprocess.run(init, stdout=log, stderr=subprocess.STDOUT).returncode:
         print(open("/tmp/server.log").read())
         raise RuntimeError("initializing the data directory failed")
@@ -97,9 +90,7 @@ def initialize(settings):
 def start_server(local_only=False):
     log = open("/tmp/server.log", "a")
     options = ["--skip-networking"] if local_only else []
-    if FLAVOR == "mysql" and local_only:
-        options.append("--mysqlx=0")
-    server = subprocess.Popen([SERVER, "--user=mysql", "--bind-address=127.0.0.1", "--port=3306",
+    server = subprocess.Popen(["mariadbd", "--user=mysql", "--bind-address=127.0.0.1", "--port=3306",
                                f"--socket={SERVER_SOCKET}", *options], stdout=log, stderr=subprocess.STDOUT)
     for _ in range(120):
         if server.poll() is not None:
@@ -165,7 +156,7 @@ def norm(v):
 
 
 def for_flavor(event, rules):
-    """The expected event as this flavor submits it (the vector file's `flavors`)."""
+    """The expected event as MariaDB submits it (the vector file's `flavors`)."""
     event = json.loads(json.dumps(event))
     omit = set(rules.get("omit", []))
     queries = rules.get("queries", {})
@@ -313,7 +304,7 @@ def main():
         initialize({})
         return run_standalone(True)
     doc = json.load(open(sys.argv[1]))
-    rules = doc["flavors"].get(FLAVOR, {})
+    rules = doc["flavors"]["mariadb"]
     initialize(doc["settings"])
     server = start_server()
     try:
@@ -325,11 +316,6 @@ def main():
             if err:
                 raise RuntimeError(f"setup {sql}: {err} {msg}")
         c.close()
-        for user, password, database in doc["accounts"]:
-            # caches each account's password hash, so TCP logins without TLS work on MySQL too
-            c = Client()
-            c.connect(user, password, database, tcp=False)
-            c.close()
         if status("Ember_dropped") < len(doc["setup"]) or status("Ember_sent") != 0:
             fail("the setup's submissions to a missing socket were not counted as dropped")
 
@@ -358,9 +344,9 @@ def main():
         server.wait()
     if failures:
         print(open("/tmp/server.log").read()[-4000:])
-        print(f"{len(failures)} failures ({FLAVOR}, {doc['vectors'].__len__()} vectors)")
+        print(f"{len(failures)} failures ({len(doc['vectors'])} vectors)")
         sys.exit(1)
-    print(f"ok: {len(doc['vectors'])} vectors and the failure modes ({FLAVOR})")
+    print(f"ok: {len(doc['vectors'])} vectors and the failure modes")
     run_standalone(False)
 
 

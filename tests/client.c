@@ -1,12 +1,12 @@
 /*
- * The SQL client tests/runner.py drives (one process per session), built against MariaDB Connector/C, which speaks
- * to both flavors. It reads commands from stdin, one per line, fields separated by tabs, with `\\`, `\t` and `\n`
+ * The SQL client tests/runner.py drives (one process per session), built against MariaDB Connector/C.
+ * It reads commands from stdin, one per line, fields separated by tabs, with `\\`, `\t` and `\n`
  * escaped, and answers each with one line: `ok [ID]` or `error ERRNO MESSAGE`. In the commands below, ID is that
  * answer's value.
  *
- *   connect HOST PORT SOCKET USER PASSWORD DATABASE PROGRAM TLS MULTI
- *                                                                ID: the connection id; TLS 1 requires TLS, MULTI 1
- *                                                                allows several statements in one `sql`
+ *   connect HOST PORT SOCKET USER PASSWORD DATABASE PROGRAM MULTI
+ *                                                                ID: the connection id; MULTI 1 allows several
+ *                                                                statements in one `sql`
  *   sql TEXT                                                     runs it and reads every result
  *   prepare TEXT PARAM...                                        prepares, executes with string parameters, closes
  *   change_user USER PASSWORD DATABASE                           ID: the connection id
@@ -62,8 +62,8 @@ static void answer_error(unsigned int no, const char *msg)
 
 static void do_connect(char **f, int n)
 {
-	if (n < 10) {
-		answer_error(0, "connect needs 9 fields");
+	if (n < 9) {
+		answer_error(0, "connect needs 8 fields");
 		return;
 	}
 	if (db) {
@@ -75,13 +75,8 @@ static void do_connect(char **f, int n)
 	if (nul_if_empty(f[7])) {
 		mysql_optionsv(db, MYSQL_OPT_CONNECT_ATTR_ADD, "program_name", f[7]);
 	}
-	if (!strcmp(f[8], "1")) {
-		my_bool on = 1, off = 0;
-		mysql_optionsv(db, MYSQL_OPT_SSL_ENFORCE, &on);
-		mysql_optionsv(db, MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &off);
-	}
 	if (!mysql_real_connect(db, nul_if_empty(f[1]), f[4], f[5], nul_if_empty(f[6]), (unsigned int) atoi(f[2]),
-			nul_if_empty(f[3]), !strcmp(f[9], "1") ? CLIENT_MULTI_STATEMENTS : 0)) {
+			nul_if_empty(f[3]), !strcmp(f[8], "1") ? CLIENT_MULTI_STATEMENTS : 0)) {
 		answer_error(mysql_errno(db), mysql_error(db));
 		mysql_close(db);
 		db = NULL;

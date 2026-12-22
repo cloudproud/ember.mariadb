@@ -1,24 +1,24 @@
-# Ember sensor for MariaDB and MySQL
+# Ember sensor for MariaDB
 
 An audit plugin, `ember.so`, that reports every statement as it completes (source `db`) and every login and change
 of user (source `db_session`). It runs standalone or with the optional host agent. In both modes the audit callback
 only submits to a bounded local queue, without waiting. The sender extracts observations and seals the original
 events before signing and uploading them. The cluster and each database keep their own activity.
 
-Supported servers: MariaDB 10.11 and 11.4, MySQL 8.0 and 8.4 on Linux amd64 (glibc).
+Supported servers: MariaDB 10.11 and 11.4 on Linux amd64 (glibc).
 
 ## Get the installer
 
-Download `ember-mysql-linux-amd64.tar.gz` and `SHA256SUMS` from the same
-[release](https://github.com/cloudproud/ember.mysql/releases). In an empty directory:
+Download `ember-mariadb-linux-amd64.tar.gz` and `SHA256SUMS` from the same
+[release](https://github.com/cloudproud/ember.mariadb/releases). In an empty directory:
 
 ```shell
 sha256sum -c SHA256SUMS
-tar -xzf ember-mysql-linux-amd64.tar.gz
+tar -xzf ember-mariadb-linux-amd64.tar.gz
 ```
 
 The bundle includes the sender (`libember_native.so`) and one plugin per supported server. `install.sh` selects
-the plugin by flavor and major.minor version. It warns if the server patch version differs from the plugin's
+the plugin by major.minor version. It warns if the server patch version differs from the plugin's
 `VERSION` file. No runtime download is needed on the database host.
 
 ## Build and test from source
@@ -26,12 +26,12 @@ the plugin by flavor and major.minor version. It warns if the server patch versi
 Use GNU Make, curl, sha256sum, tar and Docker with BuildKit and Linux amd64 support. Run from this repository:
 
 ```shell
-make build                          # installer and all four plugins in data/mysql/
-make build MYSQL_IMAGES=mysql:8.4   # replace the bundle with one server only
-make package                        # build all and archive in data/dist/
-make lint test                      # default: mariadb:11.4
-make test MYSQL_IMAGE=mysql:8.0
-make test-all                       # MariaDB 10.11, 11.4 and MySQL 8.0, 8.4
+make build                                # installer and both plugins in data/mariadb/
+make build MARIADB_IMAGES=mariadb:10.11   # replace the bundle with one server only
+make package                              # build all and archive in data/dist/
+make lint test                            # default: mariadb:11.4
+make test MARIADB_IMAGE=mariadb:10.11
+make test-all                             # MariaDB 10.11 and 11.4
 ```
 
 `make runtime` runs automatically. It verifies the [Ember runtime](https://github.com/cloudproud/ember.runtime/releases)
@@ -83,7 +83,7 @@ Omit the standalone settings and run as root:
 ./install.sh
 ```
 
-It reads the server's flavor and version from `mariadbd --version` (or `mysqld --version`), copies the matching
+It reads the server's version from `mariadbd --version`, copies the matching
 `ember.so` and `libember_native.so` into `plugin_dir` and writes `ember.cnf` into its configuration directory
 (`/etc/mysql/conf.d`, `/etc/my.cnf.d` or `/etc/mysql/mariadb.conf.d`):
 
@@ -101,7 +101,7 @@ In the agent's configuration, the server is a cluster:
 ```toml
 [[cluster]]
 name = "shop-db"
-engine = "mysql"                       # MariaDB and MySQL
+engine = "mariadb"
 socket_dir = "/run/ember/shop-db"
 uids = [999]                           # the server's user
 addresses = ["10.0.0.5:3306", "unix:/run/mysqld/mysqld.sock"]
@@ -113,7 +113,7 @@ and the server must reach `ember.sock` in that directory as `ember_socket`.
 
 ```Dockerfile
 FROM mariadb:11.4
-COPY data/mysql/ /tmp/ember/
+COPY data/mariadb/ /tmp/ember/
 RUN /tmp/ember/install.sh && rm -rf /tmp/ember
 ```
 
@@ -121,7 +121,7 @@ RUN /tmp/ember/install.sh && rm -rf /tmp/ember
 docker run -v /run/ember/shop-db:/run/ember ... my-mariadb
 ```
 
-The same works with `FROM mysql:8.4`. The official images run the server as uid 999.
+The official images run the server as uid 999.
 
 ## Settings
 
@@ -152,15 +152,12 @@ activity in Ember to confirm delivery. In standalone mode a full queue or a fail
 The error log has a line at most once a minute while submissions are dropped, with the reason (`No such file or
 directory`: the agent's socket is missing; `Resource temporarily unavailable`: the agent is behind).
 
-## What each server reports
+## What the sensor reports
 
-Both report each statement's text (cut to `ember_capture_limit`), its error code, the default database, the account,
-the client's address and the connection id, and for each login its user name, outcome and connection id. The
-differences:
+Each statement's text (cut to `ember_capture_limit`), its error code, the default database, the account, the
+client's address and the connection id, and for each login its user name, outcome and connection id:
 
-- MariaDB reports the account as its user name only (`shop`, where MySQL reports `shop@%`), and no client program
-  name (MySQL: the connection attribute `program_name`).
-- MySQL substitutes a prepared statement's parameter values into the text it executes, so its executions arrive with
-  the values (MariaDB: with the `?` placeholders), and hides the body of an SQL `PREPARE` (`PREPARE s FROM ...`).
-- Neither reports the rows a statement affected or returned, the database a failed login asked for, or the
-  authentication plugin of a login.
+- The account is its user name only (`shop`, not `shop@%`).
+- Prepared statements arrive with their `?` placeholders, never the parameter values.
+- MariaDB does not expose the client's program name, the rows a statement affected or returned, the database a failed
+  login asked for, or the authentication plugin of a login.
