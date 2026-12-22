@@ -233,6 +233,90 @@ def run_vector(v, rules, listener):
     return len(got)
 
 
+# Run as root with the vectors' setup: routines run as their definer, root, whose statements are not the client's.
+ROUTINES = [
+    "CREATE TABLE shop.log (id INT)",
+    "CREATE TRIGGER shop.logged AFTER INSERT ON shop.orders FOR EACH ROW INSERT INTO shop.log VALUES (NEW.id)",
+    "CREATE FUNCTION shop.note(i INT) RETURNS INT BEGIN INSERT INTO log VALUES (i); RETURN i; END",
+    "CREATE PROCEDURE shop.slow() BEGIN DO SLEEP(0.3); SELECT 1; END",
+    "CREATE PROCEDURE shop.broken() BEGIN SELECT 1; SELECT * FROM missing; END",
+    "CREATE PROCEDURE shop.dynamic() BEGIN PREPARE d FROM 'SELECT 5'; EXECUTE d; EXECUTE IMMEDIATE 'SELECT 6'; END",
+]
+
+# name, client commands, then the statement and error of each event; every one is the client's own (principal `shop`).
+STATEMENTS = [
+    ("a procedure, function or trigger is the client's statement, not those it runs",
+     [("sql", "CALL slow()"), ("sql", "CALL broken()"), ("sql", "CALL dynamic()"), ("sql", "SELECT note(1)"),
+      ("sql", "INSERT INTO orders VALUES (10, 1), (11, 1)"), ("sql", "BEGIN NOT ATOMIC SELECT 1; SELECT 2; END"),
+      ("prepare", "CALL dynamic()"), ("prepare", "CALL broken()"), ("sql", "SELECT 1")],
+     [("CALL slow()", 0), ("CALL broken()", 1146), ("CALL dynamic()", 0), ("SELECT note(1)", 0),
+      ("INSERT INTO orders VALUES (10, 1), (11, 1)", 0), ("BEGIN NOT ATOMIC SELECT 1; SELECT 2; END", 0),
+      ("CALL dynamic()", 0), ("CALL broken()", 1146), ("SELECT 1", 0)]),
+    ("every statement of a query, around procedures and EXECUTE",
+     [("sql", "PREPARE s FROM 'SELECT 2'"), ("sql", "SELECT 1; CALL slow(); SELECT 3"),
+      ("sql", "SELECT 1; EXECUTE s; SELECT 3"), ("sql", "EXECUTE s; CALL dynamic()"), ("sql", "SELECT 1; SELEC 2")],
+     [("PREPARE s FROM 'SELECT 2'", 0), ("SELECT 1", 0), ("CALL slow()", 0), ("SELECT 3", 0),
+      ("SELECT 1", 0), ("SELECT 2", 0), ("SELECT 3", 0), ("SELECT 2", 0), ("CALL dynamic()", 0),
+      ("SELECT 1", 0), ("SELEC 2", 1064)]),
+    ("EXECUTE IMMEDIATE is one event",
+     [("sql", "EXECUTE IMMEDIATE 'SELECT 7'"), ("sql", "EXECUTE IMMEDIATE 'CALL broken()'"),
+      ("sql", "EXECUTE IMMEDIATE 'SELEC 7'"), ("sql", "EXECUTE IMMEDIATE 'CALL slow()'; SELECT 3")],
+     [("SELECT 7", 0), ("CALL broken()", 1146), ("EXECUTE IMMEDIATE 'SELEC 7'", 1064), ("CALL slow()", 0),
+      ("SELECT 3", 0)]),
+    ("a statement that fails to prepare",
+     [("prepare", "SELECT * FROM orders WHERE id = '1''"), ("prepare", "SELECT * FROM missing"),
+      ("prepare", "SELECT 1")],
+     [("SELECT * FROM orders WHERE id = '1''", 1064), ("SELECT * FROM missing", 1146), ("SELECT 1", 0)]),
+    ("a bulk execution",
+     [("bulk", "INSERT INTO orders VALUES (?, 1)", 20, 21, 22), ("bulk", "INSERT INTO orders VALUES (?, 1)", 23, 20)],
+     [("INSERT INTO orders VALUES (?, 1)", 0), ("INSERT INTO orders VALUES (?, 1)", 1062)]),
+]
+
+
+def run_statements(name, commands, want, account, listener):
+    user, password, database = account
+    c = Client()
+    c.connect(user, password, database, multi=True)
+    ends = []
+    for command in commands:
+        c.call(*command)
+        ends.append(time.time() * 1000)
+    c.close()
+    events = [s["event"] for s in listener.read(len(want) + 1, 5) + listener.read(1, 0.3)]
+    got = []
+    for event in events[1:]:
+        parts = {p["name"]: p for p in event["parts"]}
+        got.append((base64.b64decode(parts["query"]["data"]).decode(),
+                    int(next(p["value"] for p in parts["result"]["pairs"] if p["key"] == "error"))))
+        if event.get("principal") != user or event.get("clientAddress") != "127.0.0.1":
+            fail(f"{name}: {got[-1]} of {event.get('principal')} at {event.get('clientAddress')}")
+        if got[-1][0] == "CALL slow()" and len(got) == 1 and int(event["ts"]) > ends[0] - 290:
+            fail(f"{name}: ts is not the start of the call, but of a statement in it")
+    if got != want:
+        fail(f"{name}:\n  got      {got}\n  expected {want}")
+    return len(events)
+
+
+def run_change_users(accounts, listener):
+    """A failed change of user names the user it asked for, not the session's (nor its database)."""
+    user, password, database = accounts[0]
+    received = 0
+    for asked, secret, into, error in (("root", "wrong", database, 1045), ("nobody", "wrong", database, 1045),
+                                       (*accounts[1][:2], "mysql", 1044)):
+        c = Client()
+        c.connect(user, password, database)
+        got, _ = c.call("change_user", asked, secret, into)
+        c.close()
+        events = [s["event"] for s in listener.read(2, 5) + listener.read(1, 0.3)]
+        received += len(events)
+        want = [{"key": "user", "value": asked}]
+        event = events[-1]
+        if got != error or len(events) != 2 or event.get("operation") != "change_user" or "principal" in event or \
+                event["parts"][0]["pairs"] != want or event["parts"][1]["pairs"] != [{"key": "error", "value": str(error)}]:
+            fail(f"a failed change of user to {asked} answered {got}: {json.dumps(events)}")
+    return received
+
+
 def answers(user, password, database):
     c = Client()
     err, msg = c.connect(user, password, database)
@@ -311,7 +395,7 @@ def main():
         # the agent socket is missing: setup runs, its submissions are dropped
         c = Client()
         c.connect("root", tcp=False)
-        for sql in doc["setup"]:
+        for sql in doc["setup"] + ROUTINES:
             err, msg = c.call("sql", sql)
             if err:
                 raise RuntimeError(f"setup {sql}: {err} {msg}")
@@ -323,6 +407,9 @@ def main():
         received = 0
         for v in doc["vectors"]:
             received += run_vector(v, rules, listener)
+        for name, commands, want in STATEMENTS:
+            received += run_statements(name, commands, want, doc["accounts"][0], listener)
+        received += run_change_users(doc["accounts"], listener)
         listener.stop()
         if status("Ember_sent") != received:
             fail(f"Ember_sent {status('Ember_sent')}, but ember listen received {received}")
@@ -346,7 +433,7 @@ def main():
         print(open("/tmp/server.log").read()[-4000:])
         print(f"{len(failures)} failures ({len(doc['vectors'])} vectors)")
         sys.exit(1)
-    print(f"ok: {len(doc['vectors'])} vectors and the failure modes")
+    print(f"ok: {len(doc['vectors'])} vectors, {len(STATEMENTS)} statement cases, changes of user and the failure modes")
     run_standalone(False)
 
 

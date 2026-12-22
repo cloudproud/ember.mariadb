@@ -9,6 +9,8 @@
  *                                                                statements in one `sql`
  *   sql TEXT                                                     runs it and reads every result
  *   prepare TEXT PARAM...                                        prepares, executes with string parameters, closes
+ *   bulk TEXT INT...                                             prepares, executes once with an array of integers for
+ *                                                                its only parameter, closes
  *   change_user USER PASSWORD DATABASE                           ID: the connection id
  *   value TEXT                                                   ID: the first row's last column
  *
@@ -143,6 +145,31 @@ static void do_prepare(char **f, int n)
 	printf("ok\n");
 }
 
+static void do_bulk(char **f, int n)
+{
+	MYSQL_BIND bind;
+	int values[MAX_FIELDS];
+	unsigned int rows = (unsigned int) (n - 2);
+	if (n < 3 || !db) {
+		answer_error(0, "bulk needs a connection, a statement and values");
+		return;
+	}
+	MYSQL_STMT *stmt = mysql_stmt_init(db);
+	memset(&bind, 0, sizeof bind);
+	for (int i = 2; i < n; i++) {
+		values[i - 2] = atoi(f[i]);
+	}
+	bind.buffer_type = MYSQL_TYPE_LONG;
+	bind.buffer = values;
+	if (mysql_stmt_prepare(stmt, f[1], strlen(f[1])) || mysql_stmt_attr_set(stmt, STMT_ATTR_ARRAY_SIZE, &rows) ||
+			mysql_stmt_bind_param(stmt, &bind) || mysql_stmt_execute(stmt)) {
+		answer_error(mysql_stmt_errno(stmt), mysql_stmt_error(stmt));
+	} else {
+		printf("ok\n");
+	}
+	mysql_stmt_close(stmt);
+}
+
 static void do_value(char **f, int n)
 {
 	if (n < 2 || !db) {
@@ -193,6 +220,8 @@ int main(void)
 			do_sql(f, n);
 		} else if (!strcmp(f[0], "prepare")) {
 			do_prepare(f, n);
+		} else if (!strcmp(f[0], "bulk")) {
+			do_bulk(f, n);
 		} else if (!strcmp(f[0], "value")) {
 			do_value(f, n);
 		} else if (!strcmp(f[0], "change_user")) {

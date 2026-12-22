@@ -158,6 +158,10 @@ Each statement's text (cut to `ember_capture_limit`), its error code, the defaul
 client's address and the connection id, and for each login its user name, outcome and connection id:
 
 - The account is its user name only (`shop`, not `shop@%`).
-- Prepared statements arrive with their `?` placeholders, never the parameter values.
+- Prepared statements arrive with their `?` placeholders, never the parameter values, and a bulk execution is one
+  statement. Preparing reports nothing unless it fails, as for a syntax error or a missing table.
+- The SQL that procedures, functions and triggers run is part of the statement that called them, not reported
+  separately.
+- A failed change of user names the user it asked for, not the database.
 - MariaDB does not expose the client's program name, the rows a statement affected or returned, the database a failed
   login asked for, or the authentication plugin of a login.

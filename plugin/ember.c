@@ -5,7 +5,6 @@
  * are non-blocking datagrams, and a missing, refusing or full socket drops the submission and counts it.
  */
 #include <errno.h>
-#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -485,13 +484,10 @@ static MYSQL_SYSVAR_ULONG(capture_limit, ember_capture_limit, PLUGIN_VAR_READONL
 	"Statement bytes captured", NULL, NULL, 65536, 0, MAX_SUBMISSION, 0);
 static MYSQL_SYSVAR_BOOL(enabled, ember_enabled, PLUGIN_VAR_READONLY | PLUGIN_VAR_OPCMDARG,
 	"Submit statements and sessions", NULL, NULL, 1);
-/* Per connection, not a server variable: the start of the statement running, in Unix ms (0: none seen). */
-static MYSQL_THDVAR_ULONGLONG(start, PLUGIN_VAR_NOSYSVAR | PLUGIN_VAR_NOCMDOPT | PLUGIN_VAR_NOCMDARG,
-	"Start of the running statement", NULL, NULL, 0, 0, ULLONG_MAX, 0);
 
 static struct st_mysql_sys_var *ember_vars[] = {
 	MYSQL_SYSVAR(key_file), MYSQL_SYSVAR(node), MYSQL_SYSVAR(addresses), MYSQL_SYSVAR(api_url),
-	MYSQL_SYSVAR(socket), MYSQL_SYSVAR(capture_limit), MYSQL_SYSVAR(enabled), MYSQL_SYSVAR(start),
+	MYSQL_SYSVAR(socket), MYSQL_SYSVAR(capture_limit), MYSQL_SYSVAR(enabled),
 	NULL,
 };
 
@@ -501,15 +497,21 @@ static struct st_mysql_show_var ember_status[] = {
 	{NULL, NULL, SHOW_UNDEF},
 };
 
-/* The statement's start when one was recorded for it, else now; clears the record. */
-static long long take_start(MYSQL_THD thd)
-{
-	long long start = (long long) THDVAR(thd, start);
-	THDVAR(thd, start) = 0;
-	return start ? start : now_ms();
-}
-
 /* ---- events ------------------------------------------------------------------------------------------------ */
+
+/*
+ * The client command this thread runs (one thread runs all of it). The statements of stored routines and triggers
+ * raise the same events as the client's own; only the query id and the text's place tell them apart.
+ */
+static _Thread_local struct {
+	unsigned long long connection;
+	unsigned long long query_id; /* the client's statement running */
+	unsigned long long reported; /* the last one submitted */
+	long long start;
+	const char *text, *end;      /* the command's text, only compared; `end` NULL: the command is over */
+	size_t user_len;
+	char user[STR_LIMIT];        /* the user a failed login asked for: the server restores the session's own */
+} command;
 
 /*
  * MariaDB's general events carry the session's user as "PRIV_USER[USER] @ HOST [IP]" and nothing else of it: the
@@ -551,40 +553,107 @@ static bool is_command(const struct mysql_event_general *g, const char *name)
 	return g->general_command && g->general_command_length == n && !memcmp(g->general_command, name, n);
 }
 
-static void on_general(MYSQL_THD thd, const struct mysql_event_general *g)
+/* A change of user ended. Its connection event describes the session before it; this one, after it. */
+static void on_change_user(event *e, const struct mysql_event_general *g)
+{
+	e->ts = now_ms();
+	e->operation = "change_user";
+	if (e->error) {
+		/* the session is back to its own user and database */
+		e->principal_len = 0;
+		e->user = command.user;
+		e->user_len = command.connection == e->connection ? command.user_len : 0;
+	} else {
+		e->database = g->database.str;
+		e->database_len = g->database.length;
+	}
+	submit_session(e);
+}
+
+static void on_general(const struct mysql_event_general *g)
 {
 	char client[INET6_ADDRSTRLEN];
 	event e;
-	if (g->event_subclass == MYSQL_AUDIT_GENERAL_LOG) {
-		THDVAR(thd, start) = (unsigned long long) now_ms();
-		return;
-	}
-	if (g->event_subclass != MYSQL_AUDIT_GENERAL_STATUS) {
-		return;
-	}
-	long long ts = take_start(thd);
-	bool change_user = is_command(g, "Change user");
-	if (!change_user && !is_command(g, "Query") && !is_command(g, "Execute")) {
-		return;
-	}
+	bool same = command.connection == g->general_thread_id;
+	bool open = same && command.end;
+
 	memset(&e, 0, sizeof e);
 	e.connection = g->general_thread_id;
 	e.error = g->general_error_code;
-	parse_general_user(g->general_user, g->general_user_length, &e, client);
-	e.client = client;
-	if (change_user) {
-		/* the connection event of a change of user describes the session before it; this one, after it */
-		e.ts = now_ms();
-		e.operation = "change_user";
-		if (e.error) {
-			e.principal_len = 0;
+	switch (g->event_subclass) {
+	case MYSQL_AUDIT_GENERAL_LOG:
+		if (!open) {
+			command.connection = g->general_thread_id;
+			command.query_id = g->query_id;
+			command.start = now_ms();
+			command.text = g->general_query;
+			command.end = g->general_query ? g->general_query + g->general_query_length : NULL;
+		} else if (is_command(g, "Execute")) {
+			/* the client's EXECUTE, whose text is the prepared one; one in a routine isn't logged as such */
+			command.query_id = g->query_id;
 		}
-		e.database = g->database.str;
-		e.database_len = g->database.length;
-		submit_session(&e);
+		return;
+	case MYSQL_AUDIT_GENERAL_ERROR:
+		if (!g->general_query) {
+			parse_general_user(g->general_user, g->general_user_length, &e, client);
+			if (!same) {
+				command.connection = g->general_thread_id;
+				command.end = NULL;
+			}
+			command.user_len = e.user_len < sizeof command.user ? e.user_len : sizeof command.user;
+			if (command.user_len) {
+				memcpy(command.user, e.user, command.user_len);
+			}
+		}
+		return;
+	case MYSQL_AUDIT_GENERAL_RESULT:
+		/* the command succeeded; the status of its last statement may still follow */
+		if (same) {
+			command.query_id = g->query_id;
+			command.end = NULL;
+		}
+		return;
+	case MYSQL_AUDIT_GENERAL_STATUS:
+		break;
+	default:
 		return;
 	}
-	e.ts = ts;
+
+	bool change_user = is_command(g, "Change user");
+	/* preparing is no statement, but one that fails to is never executed */
+	if (change_user || (!is_command(g, "Query") && !is_command(g, "Execute") && !is_command(g, "Bulk_execute") &&
+			!(e.error && is_command(g, "Prepare")))) {
+		if (same) {
+			command.end = NULL;
+		}
+		if (change_user) {
+			parse_general_user(g->general_user, g->general_user_length, &e, client);
+			e.client = client;
+			on_change_user(&e, g);
+		}
+		return;
+	}
+	const char *q = g->general_query;
+	if (open && g->query_id != command.query_id &&
+			((uintptr_t) q < (uintptr_t) command.text || (uintptr_t) q >= (uintptr_t) command.end)) {
+		return; /* a routine's or trigger's statement */
+	}
+	if (same && g->query_id == command.reported) {
+		return; /* EXECUTE and EXECUTE IMMEDIATE end twice: for the text they run, then as themselves */
+	}
+	e.ts = same && (open || g->query_id == command.query_id) ? command.start : now_ms();
+	if (!same) {
+		command.connection = g->general_thread_id;
+		command.end = NULL;
+	}
+	command.reported = g->query_id;
+	if (e.error || (q && q + g->general_query_length == command.end)) {
+		command.end = NULL;
+	} else if (open) {
+		command.start = now_ms(); /* the next statement of a multi-statement query has no log event */
+	}
+	parse_general_user(g->general_user, g->general_user_length, &e, client);
+	e.client = client;
 	e.user = NULL;
 	e.user_len = 0;
 	e.query = g->general_query;
@@ -594,7 +663,7 @@ static void on_general(MYSQL_THD thd, const struct mysql_event_general *g)
 	submit_statement(&e);
 }
 
-static void on_connection(MYSQL_THD thd, const struct mysql_event_connection *c)
+static void on_connection(const struct mysql_event_connection *c)
 {
 	char client[INET6_ADDRSTRLEN];
 	event e;
@@ -617,7 +686,6 @@ static void on_connection(MYSQL_THD thd, const struct mysql_event_connection *c)
 	e.database = c->database.str;
 	e.database_len = c->database.length;
 	submit_session(&e);
-	(void) thd;
 }
 
 static void ember_notify(MYSQL_THD thd, unsigned int event_class, const void *ev)
@@ -626,9 +694,9 @@ static void ember_notify(MYSQL_THD thd, unsigned int event_class, const void *ev
 		return;
 	}
 	if (event_class == MYSQL_AUDIT_GENERAL_CLASS) {
-		on_general(thd, (const struct mysql_event_general *) ev);
+		on_general((const struct mysql_event_general *) ev);
 	} else if (event_class == MYSQL_AUDIT_CONNECTION_CLASS) {
-		on_connection(thd, (const struct mysql_event_connection *) ev);
+		on_connection((const struct mysql_event_connection *) ev);
 	}
 }
 
