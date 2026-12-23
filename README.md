@@ -160,6 +160,8 @@ client's address and the connection id, and for each login its user name, outcom
 - The account is its user name only (`shop`, not `shop@%`).
 - Prepared statements arrive with their `?` placeholders, never the parameter values, and a bulk execution is one
   statement. Preparing reports nothing unless it fails, as for a syntax error or a missing table.
+- Literals of secret-named columns (`user_pass = '…'`) and passwords a statement sets (`IDENTIFIED BY '…'`) are replaced
+  with `[redacted]` before the statement is sealed. Other literals stay in the sealed evidence.
 - The SQL that procedures, functions and triggers run is part of the statement that called them, not reported
   separately.
 - A failed change of user names the user it asked for, not the database.
