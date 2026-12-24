@@ -36,8 +36,8 @@ enum { ORIGIN_CLIENT = 0, ORIGIN_SERVICE = 1 };
 
 static char *ember_socket;
 static char *ember_key_file, *ember_node, *ember_addresses, *ember_api_url;
+static char *ember_redact, *ember_identity_key_file;
 static EmberNative native;
-static void *sender;
 static bool standalone;
 static unsigned long ember_capture_limit;
 static char ember_enabled;
@@ -480,6 +480,11 @@ static MYSQL_SYSVAR_STR(addresses, ember_addresses, PLUGIN_VAR_READONLY | PLUGIN
 	"Comma-separated server addresses for standalone enrollment", NULL, NULL, (char *) "");
 static MYSQL_SYSVAR_STR(api_url, ember_api_url, PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
 	"Standalone sender's edge API URL, replacing the connection key's", NULL, NULL, (char *) "");
+static MYSQL_SYSVAR_STR(redact, ember_redact, PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
+	"Standalone sender's redaction rules, separated by commas or spaces", NULL, NULL, (char *) "");
+static MYSQL_SYSVAR_STR(identity_key_file, ember_identity_key_file, PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
+	"File of the key the standalone sender replaces users and client addresses with HMACs under", NULL, NULL,
+	(char *) "");
 static MYSQL_SYSVAR_ULONG(capture_limit, ember_capture_limit, PLUGIN_VAR_READONLY | PLUGIN_VAR_RQCMDARG,
 	"Statement bytes captured", NULL, NULL, 65536, 0, MAX_SUBMISSION, 0);
 static MYSQL_SYSVAR_BOOL(enabled, ember_enabled, PLUGIN_VAR_READONLY | PLUGIN_VAR_OPCMDARG,
@@ -487,6 +492,7 @@ static MYSQL_SYSVAR_BOOL(enabled, ember_enabled, PLUGIN_VAR_READONLY | PLUGIN_VA
 
 static struct st_mysql_sys_var *ember_vars[] = {
 	MYSQL_SYSVAR(key_file), MYSQL_SYSVAR(node), MYSQL_SYSVAR(addresses), MYSQL_SYSVAR(api_url),
+	MYSQL_SYSVAR(redact), MYSQL_SYSVAR(identity_key_file),
 	MYSQL_SYSVAR(socket), MYSQL_SYSVAR(capture_limit), MYSQL_SYSVAR(enabled),
 	NULL,
 };
@@ -707,6 +713,18 @@ static struct st_mysql_audit ember_audit = {
 
 /* ---- plugin ------------------------------------------------------------------------------------------------ */
 
+/*
+ * The sender for these settings, NULL when it refuses them. The library owns it: it is never unloaded, and it stops
+ * and flushes its senders when the process exits. A plugin installed again gets the same one.
+ */
+static void *sender_get(void)
+{
+	void *(*get)(const char *, const char *, const char *, const char *, const char *, const char *, const char *);
+	*(void **) &get = dlsym(native.lib, "ember_sender_get_redacting");
+	return get ? get(ember_key_file, "database_cluster", ember_node, ember_addresses, ember_api_url, ember_redact,
+		ember_identity_key_file) : NULL;
+}
+
 static int ember_init(void *p)
 {
 	size_t n = ember_socket ? strlen(ember_socket) : 0;
@@ -714,15 +732,16 @@ static int ember_init(void *p)
 	memset(&addr, 0, sizeof addr);
 	addr.sun_family = AF_UNIX;
 	standalone = (ember_key_file && *ember_key_file) || (ember_node && *ember_node) ||
-		(ember_addresses && *ember_addresses) || (ember_api_url && *ember_api_url);
+		(ember_addresses && *ember_addresses) || (ember_api_url && *ember_api_url) ||
+		(ember_redact && *ember_redact) || (ember_identity_key_file && *ember_identity_key_file);
 	if (standalone) {
 		/* Plugin init runs in the server process, before any audit callback. The sender owns fd. */
 		if (ember_enabled && ember_load(&native)) {
-			sender = native.start(ember_key_file, "database_cluster", ember_node, ember_addresses, ember_api_url);
-			fd = native.fd(sender);
+			fd = native.fd(sender_get());
 		}
 		if (ember_enabled && fd < 0) {
-			fprintf(stderr, "ember: standalone sender unavailable: every submission is dropped\n");
+			fprintf(stderr, "ember: standalone sender unavailable, check the ember_ settings: "
+				"every submission is dropped\n");
 		}
 	} else if (!n || n >= sizeof addr.sun_path) {
 		addr_len = 0;
@@ -742,8 +761,6 @@ static int ember_deinit(void *p)
 {
 	(void) p;
 	if (native.lib) {
-		native.stop(sender);
-		sender = NULL;
 		dlclose(native.lib);
 		native.lib = NULL;
 	} else if (fd >= 0) {

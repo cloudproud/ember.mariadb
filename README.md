@@ -41,7 +41,8 @@ absolute path of a local release directory to use its files instead of downloadi
 
 `make test` installs the plugin in a fresh server, checks the runtime's `db-mysql.json` vectors with `ember listen`,
 exercises unavailable agent sockets, then checks signed standalone enrollment and sealed captures against a local
-receiver. Set `EMBER_DUMP=1` to print submissions. Pull requests test the default server. Pushes to `main` and
+receiver, and opens the evidence of synthetic statements to check what redaction leaves in it. Set `EMBER_DUMP=1` to
+print submissions. Pull requests test the default server. Pushes to `main` and
 adapter tags (`v*`, independent of the runtime version) test every server before a tagged release can publish.
 
 For a live smoke test, use a dedicated test cluster key and check the cluster's activity on the test platform:
@@ -109,6 +110,8 @@ addresses = ["10.0.0.5:3306", "unix:/run/mysqld/mysqld.sock"]
 
 and the server must reach `ember.sock` in that directory as `ember_socket`.
 
+Redaction rules and the identity key belong in that file too, at the top level ([Redaction](#redaction)).
+
 ### In a container image
 
 ```Dockerfile
@@ -133,11 +136,66 @@ Read at startup only; no session can change them.
 | `ember_node` | empty | standalone: database cluster name |
 | `ember_addresses` | empty | standalone: comma-separated normalized server addresses |
 | `ember_api_url` | empty | standalone: edge API URL replacing the connection key's (empty: the key's) |
+| `ember_redact` | empty | standalone: redaction rules, separated by commas or spaces ([Redaction](#redaction)) |
+| `ember_identity_key_file` | empty | standalone: absolute path to the identity key, not the key itself |
 | `ember_socket` | `/run/ember/ember.sock` | the agent's cluster socket, used only with all standalone settings empty |
 | `ember_capture_limit` | `65536` | statement bytes captured (at most 196608); longer statements are cut, their full size kept |
 | `ember_enabled` | `ON` | `OFF` keeps the plugin loaded but silent |
 
 Prefix them with `loose-` (as `install.sh` does) so that the server still starts if the plugin cannot load.
+
+## Redaction
+
+Redaction runs in the sender, inside the server's process, before anything is hashed, sealed or sent. A removed literal
+becomes `'[redacted]'`; the rest of the statement stays.
+
+**By default** these are removed from the sealed evidence:
+
+- literals of columns with a secret name: one that contains `pass`, `pwd`, `secret`, `token`, `api_key`, `private_key`,
+  `access_key`, `credential`, `signature`, `authorization`, `cookie`, `session`, `jwt` or `cvv`, for example, also when
+  they are the argument of a function (`user_pass = MD5('…')`);
+- passwords a statement sets: `IDENTIFIED BY '…'`, `IDENTIFIED VIA … USING '…'`, `SET PASSWORD = PASSWORD('…')`;
+- secrets inside another literal: secret fields of a JSON document, the password in a URL, `token=…` in a query or
+  connection string.
+
+A column named `value` is not secret by its name.
+
+**Your own rules** name more, as `query.COLUMN`:
+
+```shell
+EMBER_REDACT='query.value query.card_* !query.session_count' \
+  EMBER_KEY_FILE=/etc/ember/cluster.key EMBER_NODE=shop-db EMBER_ADDRESSES=10.0.0.5:3306 ./install.sh
+```
+
+| rule | removes |
+|---|---|
+| `query.value` | literals compared with, assigned to or inserted into a column `value`, of any table |
+| `query.card_*` | the same for every column whose name starts with `card_` |
+| `query.$*` | literals without a column: function arguments, select lists, `LIMIT`, an `INSERT` without a column list |
+| `query` | every literal |
+| `session.user` | the user name of a login |
+| `!query.session_count` | nothing: it keeps a column a default or an earlier rule removes |
+
+Case does not matter and the last matching rule wins. A rule sees the column's name only, not its table, and removes a
+literal before Ember learns from it, so detection no longer sees that field: name what you need, not everything.
+
+Add a rule for these, which the defaults do not remove:
+
+- **Secrets without a column:** `AES_ENCRYPT(name, 'key')`, an `INSERT` without a column list, `INSERT … SELECT '…'`,
+  `SELECT '…' AS password`. Use `query.$*`, or `?` placeholders, whose values are never reported.
+- **Free text** holding a secret without its name before it (`Bearer …`): name its column.
+- **Other column names**, such as `pin` or `card_number`.
+
+**Identity key.** With `EMBER_IDENTITY_KEY_FILE=/etc/ember/identity.key` (32 to 1024 bytes, readable only by the server
+user) the account and the client's address are sent as HMACs under a key Ember never receives. The user name in a login
+stays unless `session.user` is a rule.
+
+Invalid rules or an unreadable key stop the sender, never the server; the error log says so. Restart the server after a
+change.
+
+With a host agent the statement goes to the agent on the same host over its Unix socket, and the agent redacts it: set
+`redact = ["query.value"]` and `identity_key_file` in its configuration. Setting `ember_redact` or
+`ember_identity_key_file` in the server selects standalone mode.
 
 ## Checking it
 
@@ -161,7 +219,8 @@ client's address and the connection id, and for each login its user name, outcom
 - Prepared statements arrive with their `?` placeholders, never the parameter values, and a bulk execution is one
   statement. Preparing reports nothing unless it fails, as for a syntax error or a missing table.
 - Literals of secret-named columns (`user_pass = '…'`) and passwords a statement sets (`IDENTIFIED BY '…'`) are replaced
-  with `[redacted]` before the statement is sealed. Other literals stay in the sealed evidence.
+  with `[redacted]` before the statement is sealed. Other literals stay in the sealed evidence unless a
+  [rule](#redaction) removes them.
 - The SQL that procedures, functions and triggers run is part of the statement that called them, not reported
   separately.
 - A failed change of user names the user it asked for, not the database.

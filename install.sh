@@ -9,6 +9,9 @@
 #   EMBER_NODE        standalone: name of the database cluster
 #   EMBER_ADDRESSES   standalone: comma-separated normalized addresses clients use
 #   EMBER_API_URL     standalone: the edge API URL, replacing the connection key's (default: the key's)
+#   EMBER_REDACT      standalone: redaction rules, separated by commas or spaces
+#   EMBER_IDENTITY_KEY_FILE  standalone: absolute path, on the server, to the key that replaces users and client
+#                     addresses with HMACs
 #   EMBER_PLUGIN_DIR  the server's plugin_dir (default: the server's own setting)
 #   EMBER_CONF_DIR    where ember.cnf goes (default: the first of /etc/mysql/conf.d, /etc/my.cnf.d and
 #                     /etc/mysql/mariadb.conf.d that exists)
@@ -22,10 +25,14 @@ fail() {
 	exit 1
 }
 
-case "${EMBER_KEY_FILE:-}${EMBER_NODE:-}${EMBER_ADDRESSES:-}${EMBER_API_URL:-}$socket" in
+standalone=${EMBER_KEY_FILE:-}${EMBER_NODE:-}${EMBER_ADDRESSES:-}${EMBER_API_URL:-}
+redact=${EMBER_REDACT:-}
+standalone=$standalone$redact${EMBER_IDENTITY_KEY_FILE:-}
+[ -z "${EMBER_IDENTITY_KEY:-}" ] || fail "put the identity key in a file and set EMBER_IDENTITY_KEY_FILE"
+case "$standalone$socket" in
 *\"* | *\'* | *\\* | *[[:cntrl:]]*) fail "settings must not contain quotes, backslashes or control characters" ;;
 esac
-if [ -n "${EMBER_KEY_FILE:-}${EMBER_NODE:-}${EMBER_ADDRESSES:-}${EMBER_API_URL:-}" ]; then
+if [ -n "$standalone" ]; then
 	[ -z "${EMBER_SOCKET:-}" ] || fail "use either standalone settings or EMBER_SOCKET"
 	case "${EMBER_KEY_FILE:-}" in
 	/*) ;;
@@ -36,11 +43,21 @@ if [ -n "${EMBER_KEY_FILE:-}${EMBER_NODE:-}${EMBER_ADDRESSES:-}${EMBER_API_URL:-
 	esac
 	[ "${#EMBER_NODE}" -le 64 ] || fail "EMBER_NODE too long"
 	[ -n "${EMBER_ADDRESSES:-}" ] || fail "standalone requires EMBER_ADDRESSES"
+	case "${EMBER_IDENTITY_KEY_FILE:-/}" in
+	/*) ;;
+	*) fail "EMBER_IDENTITY_KEY_FILE must be an absolute path" ;;
+	esac
+	# The server reads its configuration in lines of 4096 bytes.
+	[ "${#redact}" -le 4000 ] || fail "EMBER_REDACT too long (at most 4000 characters)"
 	settings="loose-ember-key-file = \"$EMBER_KEY_FILE\"
 loose-ember-node = \"$EMBER_NODE\"
 loose-ember-addresses = \"$EMBER_ADDRESSES\""
 	[ -z "${EMBER_API_URL:-}" ] || settings="$settings
 loose-ember-api-url = \"$EMBER_API_URL\""
+	[ -z "$redact" ] || settings="$settings
+loose-ember-redact = \"$redact\""
+	[ -z "${EMBER_IDENTITY_KEY_FILE:-}" ] || settings="$settings
+loose-ember-identity-key-file = \"$EMBER_IDENTITY_KEY_FILE\""
 else
 	settings="loose-ember-socket = \"$socket\""
 fi

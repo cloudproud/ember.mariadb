@@ -7,6 +7,8 @@ refuses and once it is gone again. The vector format is stated in the vector fil
 """
 
 import base64
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -17,6 +19,7 @@ import sys
 import time
 import zlib
 
+from evidence import Edge
 from sensor import MARKER, standalone
 
 SOCKET = "/run/ember/ember.sock"
@@ -383,6 +386,153 @@ def run_standalone(smoke):
                 raise RuntimeError("standalone server shutdown failed")
 
 
+# Synthetic. `S-` values must never leave the server, `K-` values must stay readable.
+REDACT_SETUP = [
+    "CREATE DATABASE redact",
+    "CREATE TABLE redact.t (id INT, name TEXT, user_pass TEXT, api_token TEXT, value TEXT)",
+]
+CAPTURE_LIMIT = 400
+CUT = "CREATE USER cut IDENTIFIED BY 'S-cut"
+CUT = CUT.replace("CREATE USER", "CREATE /*" + "x" * (CAPTURE_LIMIT - len(CUT) - 5) + "*/ USER")
+R = "'[redacted]'"
+
+# statement, then what its evidence holds without rules (None: the statement as sent)
+DEFAULTS = [
+    ("INSERT INTO t (id, name, user_pass, value) VALUES (1, 'K-ann', 'S-pw1', 'K-blue'), (2, 'K-bob', 'S-pw2', 'K-red')",
+     f"INSERT INTO t (id, name, user_pass, value) VALUES (1, 'K-ann', {R}, 'K-blue'), (2, 'K-bob', {R}, 'K-red')"),
+    ("SELECT name FROM t WHERE id IN (SELECT id FROM t WHERE t.api_token = 'S-token' AND value = 'K-blue')",
+     f"SELECT name FROM t WHERE id IN (SELECT id FROM t WHERE t.api_token = {R} AND value = 'K-blue')"),
+    ("UPDATE t SET `user_pass` = 'S-it''s', value = 'K-green' WHERE id = 1",
+     f"UPDATE t SET `user_pass` = {R}, value = 'K-green' WHERE id = 1"),
+    ("CREATE USER redacted IDENTIFIED BY 'S-login'", f"CREATE USER redacted IDENTIFIED BY {R}"),
+    ("SET PASSWORD FOR redacted = PASSWORD('S-set')", f"SET PASSWORD FOR redacted = PASSWORD({R})"),
+    ("SELECT id FROM t WHERE user_pass = MD5('S-md5') AND name = LOWER('K-lower')",
+     f"SELECT id FROM t WHERE user_pass = MD5({R}) AND name = LOWER('K-lower')"),
+    ("""UPDATE t SET value = '{"db":{"password":"S-json"},"value":"K-json"}'""",
+     """UPDATE t SET value = '{"db":{"password":"[redacted]"},"value":"K-json"}'"""),
+    ("UPDATE t SET value = 'mysql://K-user:S-url@db/shop?token=S-query&page=K-page'",
+     "UPDATE t SET value = 'mysql://K-user:[redacted]@db/shop?token=[redacted]&page=K-page'"),
+    ("SELECT user_pass, 'K-tokens' FROM t LIMIT 10", None),
+    (CUT + "off'", CUT[:-len("'S-cut")] + R),
+]
+
+RULES = "query.value, query.$* !query.user_pass session.user"
+RULED = [
+    ("INSERT INTO t (name, value) VALUES ('K-ann', 'S-value')", f"INSERT INTO t (name, value) VALUES ('K-ann', {R})"),
+    ("SELECT id FROM t WHERE api_token = 'S-token' AND user_pass = 'K-kept' AND name = 'K-ann'",
+     f"SELECT id FROM t WHERE api_token = {R} AND user_pass = 'K-kept' AND name = 'K-ann'"),
+    ("SELECT AES_ENCRYPT(name, 'S-aes') FROM t", f"SELECT AES_ENCRYPT(name, {R}) FROM t"),
+    ("INSERT INTO t VALUES (3, 'S-position', NULL, NULL, NULL)",
+     f"INSERT INTO t VALUES ({R}, {R}, NULL, NULL, NULL)"),
+]
+IDENTITY_KEY = "synthetic-identity-key-0123456789abcdef"
+
+
+def identity(domain, value):
+    return hmac.new(IDENTITY_KEY.encode(), f"{domain}:{value}".encode(), hashlib.sha256).hexdigest()
+
+
+def run_redaction_case(edge, statements, settings, reinstall=False):
+    """Runs `statements` with the sender reporting to `edge`; returns what the server logged and counted."""
+    paths = {"EMBER_KEY_FILE": ("/tmp/redact.key", edge.connection_key()),
+             "EMBER_IDENTITY_KEY_FILE": ("/tmp/identity.key", settings.get("EMBER_IDENTITY_KEY_FILE"))}
+    env = dict(os.environ, EMBER_NODE="shop-db", EMBER_ADDRESSES="127.0.0.1:3306", **settings)
+    for name, (path, content) in paths.items():
+        if content is not None:
+            if os.path.exists(path):  # protected_regular refuses even root a write to another user's file in /tmp
+                os.remove(path)
+            with open(path, "w") as f:
+                f.write(content)
+            shutil.chown(path, "mysql", "mysql")
+            os.chmod(path, 0o600)
+            env[name] = path
+    subprocess.run(["/out/install.sh"], env=env, check=True)
+    logged = os.path.getsize("/tmp/server.log")
+    server = start_server()
+    try:
+        if reinstall:
+            c = Client()
+            c.connect("root", tcp=False)
+            for sql in ("UNINSTALL SONAME 'ember'", "INSTALL SONAME 'ember'"):
+                err, msg = c.call("sql", sql)
+                if err:
+                    raise RuntimeError(f"{sql}: {err} {msg}")
+            c.close()
+        c = Client()
+        err, msg = c.connect("root", database="redact")
+        if err:
+            raise RuntimeError(f"connect: {err} {msg}")
+        for sql in statements:
+            err, msg = c.call("sql", sql)
+            if err and not sql.startswith("CREATE /*"):
+                raise RuntimeError(f"{sql}: {err} {msg}")
+        c.close()
+        dropped = status("Ember_dropped")
+    finally:
+        # Right away: what is still queued must be sent when the server exits.
+        server.terminate()
+        if server.wait(timeout=20):
+            raise RuntimeError("server shutdown failed")
+    with open("/tmp/server.log") as f:
+        f.seek(logged)
+        return f.read(), dropped
+
+
+def run_redaction():
+    """What the sealed evidence holds, opened, by default, with rules and an identity key, and with invalid ones."""
+    server = start_server()
+    c = Client()
+    c.connect("root", tcp=False)
+    for sql in REDACT_SETUP:
+        err, msg = c.call("sql", sql)
+        if err:
+            raise RuntimeError(f"{sql}: {err} {msg}")
+    c.close()
+    server.terminate()
+    server.wait(timeout=20)
+    with open("/etc/mysql/conf.d/ember-test.cnf", "a") as f:
+        f.write(f"loose-ember_capture_limit = {CAPTURE_LIMIT}\n")
+
+    for name, cases, settings in (("defaults", DEFAULTS, {}),
+                                  ("rules", RULED, {"EMBER_REDACT": RULES, "EMBER_IDENTITY_KEY_FILE": IDENTITY_KEY})):
+        edge = Edge()
+        log, _ = run_redaction_case(edge, [sql for sql, _ in cases], settings, reinstall=name == "rules")
+        want = [sealed or sql for sql, sealed in cases]
+        edge.until(lambda: all(w in edge.statements() for w in want), f"{name}: the expected evidence {want}")
+        edge.close()
+        opened = json.dumps(edge.events)
+        if "S-" in opened:
+            fail(f"{name}: a secret is in the evidence: {opened}")
+        literals = re.findall(r"[SK]-\w+", " ".join(sql for sql, _ in cases))
+        if any(s.encode() in b"".join(edge.wire) for s in literals):
+            fail(f"{name}: a literal left the server unsealed")
+        if "S-" in log or IDENTITY_KEY in log:
+            fail(f"{name}: a secret is in the server's log")
+        login = next(e for e in edge.events if e["source"] == "db_session" and e["client"])
+        expected = ("[redacted]", identity("user", "root"), identity("address", "127.0.0.1")) if settings else \
+            ("root", "root", "127.0.0.1")
+        if (login["parts"]["session"]["user"], login["principal"], login["client"]) != expected:
+            fail(f"{name}: the login is {login}, expected {expected}")
+        if login["parts"]["session"]["database"] != "redact" or login["parts"]["result"] != {"error": "0"}:
+            fail(f"{name}: the login lost its database or result: {login}")
+
+    for settings, reason in (({"EMBER_REDACT": "query.value !"}, "standalone sender unavailable"),
+                             ({"EMBER_IDENTITY_KEY_FILE": "S-short"}, "cannot start the sender")):
+        edge = Edge()
+        log, dropped = run_redaction_case(edge, ["SELECT 'S-invalid'"], settings)
+        edge.close()
+        if reason not in log or "S-" in log or not dropped or edge.requests:
+            fail(f"invalid {settings}: {dropped} dropped, requests {edge.requests}, log {log}")
+
+    for settings in ({"EMBER_REDACT": "query.value"}, {"EMBER_IDENTITY_KEY": IDENTITY_KEY}):
+        if not subprocess.run(["/out/install.sh"], env=dict(os.environ, **settings), stderr=subprocess.DEVNULL).returncode:
+            fail(f"install.sh accepted {list(settings)} without a standalone sender or as a value")
+    if failures:
+        print(f"{len(failures)} failures")
+        sys.exit(1)
+    print("ok: sealed evidence without secrets, by default, by rule and with an identity key; invalid settings send nothing")
+
+
 def main():
     if sys.argv[1] == "--smoke":
         initialize({})
@@ -435,6 +585,7 @@ def main():
         sys.exit(1)
     print(f"ok: {len(doc['vectors'])} vectors, {len(STATEMENTS)} statement cases, changes of user and the failure modes")
     run_standalone(False)
+    run_redaction()
 
 
 if __name__ == "__main__":

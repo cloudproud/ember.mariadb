@@ -16,7 +16,7 @@ FROM build AS bundle
 COPY --from=runtime libember_native-linux-amd64.so /out/libember_native.so
 
 FROM bundle AS test
-RUN set -eux; apt-get update; apt-get install -y --no-install-recommends python3; rm -rf /var/lib/apt/lists/*
+RUN set -eux; apt-get update; apt-get install -y --no-install-recommends python3 python3-cryptography; rm -rf /var/lib/apt/lists/*
 COPY tests/client.c /usr/src/ember/tests/
 ARG EXTRA_CFLAGS=""
 RUN cc -O2 -Wall -Wextra $EXTRA_CFLAGS -o /usr/local/bin/ember-sql /usr/src/ember/tests/client.c \
