@@ -219,15 +219,19 @@ static void w_cstr(ew *w, uint32_t field, const char *s)
 }
 
 /* A KeyValue of a Part's pairs; an empty value omits the pair. */
-static void w_pair(ew *w, const char *k, const char *v, size_t vn)
+static void w_keyvalue(ew *w, uint32_t field, const char *k, const char *v, size_t vn)
 {
-	if (!v || !vn) {
-		return;
-	}
-	size_t at = w_open(w, 4);
+	size_t at = w_open(w, field);
 	w_cstr(w, 1, k);
 	w_str(w, 2, v, vn);
 	w_close(w, at);
+}
+
+static void w_pair(ew *w, const char *k, const char *v, size_t vn)
+{
+	if (v && vn) {
+		w_keyvalue(w, 4, k, v, vn);
+	}
 }
 
 static void w_pair_num(ew *w, const char *k, long long v)
@@ -447,7 +451,7 @@ static void submit_session(const event *e)
 	w_str(&w, 1, id, 36);
 	w_uint(&w, 2, (uint64_t) e->ts);
 	w_str(&w, 6, "db_session", 10);
-	w_cstr(&w, 7, e->operation);
+	w_keyvalue(&w, 19, "event", e->operation, strlen(e->operation));
 	size_t part = w_part(&w, "session", ENCODING_PAIRS);
 	w_pair(&w, "user", e->user, e->user_len);
 	w_pair(&w, "database", e->database, e->database_len);

@@ -97,6 +97,9 @@ loose-ember-socket = /run/ember/ember.sock
 Then restart the server. `EMBER_SOCKET`, `EMBER_PLUGIN_DIR` and `EMBER_CONF_DIR` override the socket, the plugin
 directory and the configuration directory. A server that cannot load the plugin logs it and starts without it.
 
+Update the agent first: this version needs an agent built with Ember runtime 0.7.0 or later. An older one drops the
+sensor's session events.
+
 In the agent's configuration, the server is a cluster:
 
 ```toml

@@ -314,7 +314,7 @@ def run_change_users(accounts, listener):
         received += len(events)
         want = [{"key": "user", "value": asked}]
         event = events[-1]
-        if got != error or len(events) != 2 or event.get("operation") != "change_user" or "principal" in event or \
+        if got != error or len(events) != 2 or event.get("operation") != [{"key": "event", "value": "change_user"}] or "principal" in event or \
                 event["parts"][0]["pairs"] != want or event["parts"][1]["pairs"] != [{"key": "error", "value": str(error)}]:
             fail(f"a failed change of user to {asked} answered {got}: {json.dumps(events)}")
     return received
