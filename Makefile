@@ -9,7 +9,7 @@ TEST_TAG := ember-mariadb-test:$(subst :,-,$(subst /,-,$(MARIADB_IMAGE)))
 DOCKER_BUILD := docker build --platform linux/amd64 --build-context runtime="$(RUNTIME_DIR)" -q \
 	--build-arg EXTRA_CFLAGS="-Wall -Wextra -Werror"
 SENSOR_RUN := docker run --rm --platform linux/amd64 -v "$(CURDIR)/tests":/usr/src/ember/tests:ro \
-	-v "$(RUNTIME_DIR)":/runtime:ro -e PYTHONPATH=/runtime/tests
+	-v "$(RUNTIME_DIR)":/runtime:ro -e PYTHONPATH=/runtime/tests:/runtime/proto
 SMOKE_NETWORK ?= host
 
 .PHONY: build package lint test-image test test-all smoke
