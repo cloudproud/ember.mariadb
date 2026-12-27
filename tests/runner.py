@@ -421,15 +421,13 @@ DEFAULTS = [
     (CUT + "off'", CUT[:-len("'S-cut")] + R),
 ]
 
-# A runtime that ships the operation standard names a statement's `command`; older ones, up to v0.7.0, its `verb`.
-COMMAND = "command" if os.path.exists("/runtime/proto/vectors/operations.json") else "verb"
 # A statement and the operation the platform receives for it.
 OPERATIONS = [
-    ("SELECT name FROM t WHERE id = 7", {COMMAND: "SELECT", "table": "t"}),
-    ("insert into redact.t (id) values (8)", {COMMAND: "INSERT", "table": "t"}),
-    ("UPDATE LOW_PRIORITY t SET value = 'K-blue' WHERE id = 7", {COMMAND: "UPDATE", "table": "t"}),
-    ("SELECT 1", {COMMAND: "SELECT"}),
-    ("BEGIN", {COMMAND: "BEGIN"}),
+    ("SELECT name FROM t WHERE id = 7", {"command": "SELECT", "table": "t"}),
+    ("insert into redact.t (id) values (8)", {"command": "INSERT", "table": "t"}),
+    ("UPDATE LOW_PRIORITY t SET value = 'K-blue' WHERE id = 7", {"command": "UPDATE", "table": "t"}),
+    ("SELECT 1", {"command": "SELECT"}),
+    ("BEGIN", {"command": "BEGIN"}),
 ]
 
 RULES = "query.value, query.$* !query.user_pass session.user"
