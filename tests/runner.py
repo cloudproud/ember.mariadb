@@ -19,6 +19,7 @@ import sys
 import time
 import zlib
 
+from conformance.operations import check_event
 from evidence import Edge
 from sensor import MARKER, standalone
 
@@ -222,6 +223,10 @@ def run_vector(v, rules, listener):
         if event is None or set(sub) != {"event"}:
             fail(f"{v['name']} #{i}: not an event submission: {json.dumps(sub)}")
             continue
+        # A statement sends no operation: its SQL names it.
+        broken = check_event(event)
+        if broken or event.get("source") == "db" and event.get("operation"):
+            fail(f"{v['name']} #{i} breaks the operation standard: {broken or 'a statement with an operation'}")
         if not UUID4.match(event.pop("id", "")):
             fail(f"{v['name']} #{i}: id is not a UUIDv4")
         ts = int(event.pop("ts", 0))
@@ -416,6 +421,17 @@ DEFAULTS = [
     (CUT + "off'", CUT[:-len("'S-cut")] + R),
 ]
 
+# A runtime that ships the operation standard names a statement's `command`; older ones, up to v0.7.0, its `verb`.
+COMMAND = "command" if os.path.exists("/runtime/proto/vectors/operations.json") else "verb"
+# A statement and the operation the platform receives for it.
+OPERATIONS = [
+    ("SELECT name FROM t WHERE id = 7", {COMMAND: "SELECT", "table": "t"}),
+    ("insert into redact.t (id) values (8)", {COMMAND: "INSERT", "table": "t"}),
+    ("UPDATE LOW_PRIORITY t SET value = 'K-blue' WHERE id = 7", {COMMAND: "UPDATE", "table": "t"}),
+    ("SELECT 1", {COMMAND: "SELECT"}),
+    ("BEGIN", {COMMAND: "BEGIN"}),
+]
+
 RULES = "query.value, query.$* !query.user_pass session.user"
 RULED = [
     ("INSERT INTO t (name, value) VALUES ('K-ann', 'S-value')", f"INSERT INTO t (name, value) VALUES ('K-ann', {R})"),
@@ -515,6 +531,15 @@ def run_redaction():
             fail(f"{name}: the login is {login}, expected {expected}")
         if login["parts"]["session"]["database"] != "redact" or login["parts"]["result"] != {"error": "0"}:
             fail(f"{name}: the login lost its database or result: {login}")
+
+    edge = Edge()
+    run_redaction_case(edge, [sql for sql, _ in OPERATIONS], {})
+    got = lambda: [e["operation"] for e in edge.events if e["client"]]
+    want = [{"event": "connect"}] + [operation for _, operation in OPERATIONS]
+    edge.until(lambda: len(got()) >= len(want), f"operations {want}")
+    edge.close()
+    if got() != want:
+        fail(f"the platform received the operations {got()}, expected {want}")
 
     for settings, reason in (({"EMBER_REDACT": "query.value !"}, "standalone sender unavailable"),
                              ({"EMBER_IDENTITY_KEY_FILE": "S-short"}, "cannot start the sender")):

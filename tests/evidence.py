@@ -125,7 +125,9 @@ class Edge:
             n = sealed.get(1, [0])[0].to_bytes(4, "big")
             key = HKDF(hashes.SHA256(), 32, None, b"ember/v1/seal/item" + n).derive(data_key)
             opened = AESGCM(key).decrypt(bytes(12), sealed[4][0], batch[3][0] + batch[8][0] + n)
-            self.events.append(event(opened))
+            # Beside the evidence: the operation the runtime read, as the platform receives it (`Observation.operation`).
+            read = {text(kv, 1): text(kv, 2) for kv in map(fields, fields(sealed[2][0]).get(20, []))}
+            self.events.append({**event(opened), "operation": read})
         return 204, b""
 
     def statements(self):
